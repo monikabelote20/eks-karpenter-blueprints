@@ -1,0 +1,208 @@
+#!/usr/bin/env python3
+"""Validate the Kubernetes manifests in this repository.
+
+Checks every YAML document under the given paths (default: blueprints/, argocd/
+and examples/ where they exist) for:
+
+- basic structure: apiVersion, kind and a valid metadata.name;
+- duplicate objects (same apiVersion group, kind, namespace and name);
+- Karpenter v1 rules for NodePools and EC2NodeClasses, including that every
+  NodePool's nodeClassRef points at an EC2NodeClass defined in the repository.
+
+Errors fail the run (exit status 1). Warnings are printed but only fail the run
+with --strict.
+
+Usage: python3 scripts/validate.py [--strict] [PATH ...]
+"""
+
+from __future__ import annotations
+
+import argparse
+import re
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import yaml
+
+DEFAULT_PATHS = ("blueprints", "argocd", "examples")
+NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
+OPERATORS = {"In", "NotIn", "Exists", "DoesNotExist", "Gt", "Lt"}
+DEPRECATED_APIS = {"karpenter.sh/v1beta1", "karpenter.k8s.aws/v1beta1", "karpenter.sh/v1alpha5"}
+
+
+@dataclass
+class Doc:
+    """One YAML document and where it came from."""
+
+    path: Path
+    index: int
+    body: dict
+
+    @property
+    def kind(self) -> str:
+        return self.body.get("kind", "")
+
+    @property
+    def name(self) -> str:
+        return (self.body.get("metadata") or {}).get("name", "")
+
+    @property
+    def ref(self) -> str:
+        return f"{self.kind}/{self.name}"
+
+    @property
+    def where(self) -> str:
+        return f"{self.path}#{self.index}"
+
+
+@dataclass
+class Report:
+    errors: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+    def error(self, doc: Doc, msg: str) -> None:
+        self.errors.append(f"{doc.where}: {doc.ref}: {msg}")
+
+    def warn(self, doc: Doc, msg: str) -> None:
+        self.warnings.append(f"{doc.where}: {doc.ref}: {msg}")
+
+
+def load(paths: list[Path], report: Report) -> list[Doc]:
+    """Read every *.yaml / *.yml file below paths, in sorted order."""
+    files: list[Path] = []
+    for path in paths:
+        if path.is_dir():
+            files.extend(sorted(p for p in path.rglob("*") if p.suffix in (".yaml", ".yml")))
+        elif path.is_file():
+            files.append(path)
+    docs = []
+    for file in files:
+        try:
+            bodies = list(yaml.safe_load_all(file.read_text()))
+        except yaml.YAMLError as exc:
+            report.errors.append(f"{file}: invalid YAML: {exc}")
+            continue
+        for i, body in enumerate(bodies):
+            if body is None:
+                continue
+            if not isinstance(body, dict):
+                report.errors.append(f"{file}#{i}: document is not a mapping")
+                continue
+            docs.append(Doc(file, i, body))
+    return docs
+
+
+def check_structure(doc: Doc, report: Report) -> None:
+    for key in ("apiVersion", "kind"):
+        if not doc.body.get(key):
+            report.error(doc, f"missing {key}")
+    if not doc.name:
+        report.error(doc, "missing metadata.name")
+    elif len(doc.name) > 253 or not NAME_RE.match(doc.name):
+        report.error(doc, f"metadata.name {doc.name!r} is not a valid DNS subdomain name")
+    if doc.body.get("apiVersion") in DEPRECATED_APIS:
+        report.error(doc, f"{doc.body['apiVersion']} is no longer served; use the v1 API")
+
+
+def check_requirements(doc: Doc, requirements, report: Report) -> None:
+    if requirements is None:
+        return
+    if not isinstance(requirements, list):
+        report.error(doc, "requirements must be a list")
+        return
+    for i, req in enumerate(requirements):
+        where = f"requirements[{i}]"
+        if not isinstance(req, dict) or not req.get("key"):
+            report.error(doc, f"{where} needs a key")
+            continue
+        op = req.get("operator")
+        values = req.get("values") or []
+        if op not in OPERATORS:
+            report.error(doc, f"{where} ({req['key']}): unknown operator {op!r}")
+        elif op in ("In", "NotIn") and not values:
+            report.error(doc, f"{where} ({req['key']}): {op} needs at least one value")
+        elif op in ("Exists", "DoesNotExist") and values:
+            report.error(doc, f"{where} ({req['key']}): {op} takes no values")
+        elif op in ("Gt", "Lt") and (len(values) != 1 or not str(values[0]).lstrip("-").isdigit()):
+            report.error(doc, f"{where} ({req['key']}): {op} needs exactly one integer value")
+
+
+def check_nodepool(doc: Doc, report: Report, nodeclasses: set[str]) -> None:
+    spec = doc.body.get("spec") or {}
+    template = (spec.get("template") or {}).get("spec") or {}
+    ref = template.get("nodeClassRef") or {}
+    if not ref:
+        report.error(doc, "spec.template.spec.nodeClassRef is required")
+    else:
+        if ref.get("group") != "karpenter.k8s.aws" or ref.get("kind") != "EC2NodeClass":
+            report.error(
+                doc, "nodeClassRef must have group karpenter.k8s.aws and kind EC2NodeClass"
+            )
+        if not ref.get("name"):
+            report.error(doc, "nodeClassRef.name is required")
+        elif ref["name"] not in nodeclasses:
+            report.error(
+                doc, f"nodeClassRef points at EC2NodeClass {ref['name']!r}, not defined here"
+            )
+    check_requirements(doc, template.get("requirements"), report)
+    if not spec.get("limits"):
+        report.warn(doc, "no spec.limits: the NodePool can scale without bound")
+
+
+def check_nodeclass(doc: Doc, report: Report) -> None:
+    spec = doc.body.get("spec") or {}
+    if bool(spec.get("role")) == bool(spec.get("instanceProfile")):
+        report.error(doc, "set exactly one of spec.role or spec.instanceProfile")
+    for key in ("amiSelectorTerms", "subnetSelectorTerms", "securityGroupSelectorTerms"):
+        terms = spec.get(key)
+        if not isinstance(terms, list) or not terms:
+            report.error(doc, f"spec.{key} needs at least one term")
+
+
+def validate(docs: list[Doc], report: Report) -> None:
+    seen: dict[tuple, str] = {}
+    for doc in docs:
+        check_structure(doc, report)
+        group = str(doc.body.get("apiVersion", "")).split("/")[0]
+        ns = (doc.body.get("metadata") or {}).get("namespace", "")
+        key = (group, doc.kind, ns, doc.name)
+        if key in seen:
+            report.error(doc, f"duplicate of {seen[key]}")
+        else:
+            seen[key] = doc.where
+
+    nodeclasses = {d.name for d in docs if d.kind == "EC2NodeClass"}
+    for doc in docs:
+        api = doc.body.get("apiVersion")
+        if doc.kind == "NodePool" and api == "karpenter.sh/v1":
+            check_nodepool(doc, report, nodeclasses)
+        elif doc.kind == "EC2NodeClass" and api == "karpenter.k8s.aws/v1":
+            check_nodeclass(doc, report)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("paths", nargs="*", type=Path)
+    parser.add_argument("--strict", action="store_true", help="treat warnings as errors")
+    args = parser.parse_args(argv)
+    paths = args.paths or [Path(p) for p in DEFAULT_PATHS if Path(p).exists()]
+
+    report = Report()
+    docs = load(paths, report)
+    validate(docs, report)
+
+    for line in report.errors:
+        print(f"error: {line}")
+    for line in report.warnings:
+        print(f"warning: {line}")
+    failed = bool(report.errors) or (args.strict and bool(report.warnings))
+    print(
+        f"{len(docs)} documents checked: {len(report.errors)} errors, "
+        f"{len(report.warnings)} warnings"
+    )
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
