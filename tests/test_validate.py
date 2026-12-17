@@ -150,3 +150,80 @@ def test_repository_manifests_are_valid():
     root = Path(__file__).resolve().parents[1]
     paths = [str(root / p) for p in validate.DEFAULT_PATHS if (root / p).exists()]
     assert validate.main(paths) == 0
+
+
+def disruption_pool(block: str) -> str:
+    return NODEPOOL.replace("  limits:", block + "  limits:")
+
+
+@pytest.mark.parametrize(
+    ("block", "message"),
+    [
+        (
+            "  disruption:\n    consolidationPolicy: WhenEmptyOrUnderutilized\n"
+            "    consolidateAfter: 1m\n    budgets:\n      - nodes: '10%'\n",
+            None,
+        ),
+        (
+            "  disruption:\n    consolidationPolicy: WhenUnderutilized\n",
+            "renamed WhenEmptyOrUnderutilized in v1",
+        ),
+        ("  disruption:\n    consolidateAfter: 1 minute\n", "consolidateAfter '1 minute'"),
+        ("  disruption:\n    consolidateAfter: Never\n", None),
+        ("  disruption:\n    expireAfter: 720h\n", "expireAfter belongs in spec.template.spec"),
+        ("  disruption:\n    budgets:\n      - nodes: '110%'\n", "nodes '110%'"),
+        (
+            "  disruption:\n    budgets:\n      - nodes: '0'\n        schedule: '0 9 * * *'\n",
+            "schedule and duration must be set together",
+        ),
+        (
+            "  disruption:\n    budgets:\n      - nodes: '0'\n        schedule: '0 9 * * mon-fri'\n"
+            "        duration: 8h\n        reasons: [Drifted]\n",
+            None,
+        ),
+        (
+            "  disruption:\n    budgets:\n      - nodes: '0'\n        schedule: 'weekdays'\n"
+            "        duration: 8h\n",
+            "five-field cron expression",
+        ),
+        (
+            "  disruption:\n    budgets:\n      - nodes: '1'\n        reasons: [Expired]\n",
+            "unknown reasons ['Expired']",
+        ),
+    ],
+)
+def test_disruption_settings(tmp_path, block, message):
+    report, _ = run(tmp_path, NODECLASS, disruption_pool(block))
+    if message is None:
+        assert report.errors == [], report.errors
+    else:
+        assert any(message in e for e in report.errors), report.errors
+
+
+def test_expire_after_format_in_template(tmp_path):
+    pool = NODEPOOL.replace(
+        "      requirements:", "      expireAfter: 30 days\n      requirements:"
+    )
+    report, _ = run(tmp_path, NODECLASS, pool)
+    assert any("expireAfter '30 days'" in e for e in report.errors)
+
+
+def test_spot_with_few_instance_types_warns(tmp_path):
+    narrow = NODEPOOL.replace(
+        "        - key: karpenter.k8s.aws/instance-generation",
+        "        - key: node.kubernetes.io/instance-type\n"
+        "          operator: In\n"
+        '          values: ["m6i.large", "m6a.large"]\n'
+        "        - key: karpenter.k8s.aws/instance-generation",
+    )
+    report, _ = run(tmp_path, NODECLASS, narrow)
+    assert any("fewer than 4 instance types" in w for w in report.warnings)
+    on_demand = narrow.replace('values: ["spot", "on-demand"]', 'values: ["on-demand"]')
+    report, _ = run(tmp_path, NODECLASS, on_demand)
+    assert report.warnings == []
+
+
+def test_repository_manifests_pass_strict():
+    root = Path(__file__).resolve().parents[1]
+    paths = [str(root / p) for p in validate.DEFAULT_PATHS if (root / p).exists()]
+    assert validate.main(paths + ["--strict"]) == 0

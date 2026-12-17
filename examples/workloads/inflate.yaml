@@ -1,0 +1,37 @@
+# Scale this Deployment up to watch Karpenter provision nodes, and back to zero to watch
+# consolidation remove them:
+#
+#   kubectl apply -f examples/workloads/inflate.yaml
+#   kubectl scale deployment inflate --replicas 20
+#   kubectl get nodeclaims -w
+#   kubectl scale deployment inflate --replicas 0
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: inflate
+  namespace: default
+spec:
+  replicas: 0
+  selector:
+    matchLabels:
+      app: inflate
+  template:
+    metadata:
+      labels:
+        app: inflate
+    spec:
+      terminationGracePeriodSeconds: 0
+      nodeSelector:
+        workload-class: general
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+      containers:
+        - name: inflate
+          image: public.ecr.aws/eks-distro/kubernetes/pause:3.7
+          resources:
+            requests:
+              cpu: "1"
+              memory: 1Gi
+          securityContext:
+            allowPrivilegeEscalation: false

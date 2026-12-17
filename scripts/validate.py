@@ -30,6 +30,13 @@ NAME_RE = re.compile(r"^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$")
 OPERATORS = {"In", "NotIn", "Exists", "DoesNotExist", "Gt", "Lt"}
 DEPRECATED_APIS = {"karpenter.sh/v1beta1", "karpenter.k8s.aws/v1beta1", "karpenter.sh/v1alpha5"}
 
+# Patterns from the Karpenter v1 CRD schemas.
+DURATION_RE = re.compile(r"^(([0-9]+(s|m|h))+|Never)$")
+BUDGET_NODES_RE = re.compile(r"^((100|[0-9]{1,2})%|[0-9]+)$")
+BUDGET_DURATION_RE = re.compile(r"^((([0-9]+(h|m))|([0-9]+h[0-9]+m))(0s)?)$")
+CONSOLIDATION_POLICIES = {"WhenEmpty", "WhenEmptyOrUnderutilized"}
+DISRUPTION_REASONS = {"Underutilized", "Empty", "Drifted"}
+
 
 @dataclass
 class Doc:
@@ -128,6 +135,65 @@ def check_requirements(doc: Doc, requirements, report: Report) -> None:
             report.error(doc, f"{where} ({req['key']}): {op} needs exactly one integer value")
 
 
+def check_disruption(doc: Doc, spec: dict, template: dict, report: Report) -> None:
+    disruption = spec.get("disruption") or {}
+    policy = disruption.get("consolidationPolicy")
+    if policy is not None and policy not in CONSOLIDATION_POLICIES:
+        hint = " (renamed WhenEmptyOrUnderutilized in v1)" if policy == "WhenUnderutilized" else ""
+        report.error(doc, f"unknown consolidationPolicy {policy!r}{hint}")
+    after = disruption.get("consolidateAfter")
+    if after is not None and not DURATION_RE.match(str(after)):
+        report.error(doc, f"consolidateAfter {after!r} must be a duration like 30s, 5m or Never")
+    if "expireAfter" in disruption:
+        report.error(doc, "expireAfter belongs in spec.template.spec in the v1 API")
+    expire = template.get("expireAfter")
+    if expire is not None and not DURATION_RE.match(str(expire)):
+        report.error(doc, f"expireAfter {expire!r} must be a duration like 720h or Never")
+
+    budgets = disruption.get("budgets")
+    if budgets is None:
+        return
+    if not isinstance(budgets, list):
+        report.error(doc, "disruption.budgets must be a list")
+        return
+    for i, budget in enumerate(budgets):
+        where = f"budgets[{i}]"
+        nodes = str((budget or {}).get("nodes", ""))
+        if not BUDGET_NODES_RE.match(nodes):
+            report.error(doc, f"{where}: nodes {nodes!r} must be a count or a percentage")
+        schedule, duration = budget.get("schedule"), budget.get("duration")
+        if bool(schedule) != bool(duration):
+            report.error(doc, f"{where}: schedule and duration must be set together")
+        if duration and not BUDGET_DURATION_RE.match(str(duration)):
+            report.error(doc, f"{where}: duration {duration!r} must be hours and minutes, like 8h")
+        if schedule and len(str(schedule).split()) != 5 and not str(schedule).startswith("@"):
+            report.error(
+                doc, f"{where}: schedule {schedule!r} must be a five-field cron expression"
+            )
+        unknown = set(budget.get("reasons") or []) - DISRUPTION_REASONS
+        if unknown:
+            report.error(doc, f"{where}: unknown reasons {sorted(unknown)}")
+
+
+def requirement(template: dict, key: str) -> dict | None:
+    for req in template.get("requirements") or []:
+        if isinstance(req, dict) and req.get("key") == key:
+            return req
+    return None
+
+
+def check_spot_diversity(doc: Doc, template: dict, report: Report) -> None:
+    """Spot needs many instance types to find capacity and avoid interruptions."""
+    capacity = requirement(template, "karpenter.sh/capacity-type")
+    if not capacity or "spot" not in (capacity.get("values") or []):
+        return
+    types = requirement(template, "node.kubernetes.io/instance-type")
+    if types and types.get("operator") == "In" and len(types.get("values") or []) < 4:
+        report.warn(
+            doc, "spot with fewer than 4 instance types: widen the selection to cut interruptions"
+        )
+
+
 def check_nodepool(doc: Doc, report: Report, nodeclasses: set[str]) -> None:
     spec = doc.body.get("spec") or {}
     template = (spec.get("template") or {}).get("spec") or {}
@@ -146,6 +212,8 @@ def check_nodepool(doc: Doc, report: Report, nodeclasses: set[str]) -> None:
                 doc, f"nodeClassRef points at EC2NodeClass {ref['name']!r}, not defined here"
             )
     check_requirements(doc, template.get("requirements"), report)
+    check_disruption(doc, spec, template, report)
+    check_spot_diversity(doc, template, report)
     if not spec.get("limits"):
         report.warn(doc, "no spec.limits: the NodePool can scale without bound")
 
