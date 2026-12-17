@@ -125,10 +125,30 @@ notice should run on on-demand (as above) or on a dedicated NodePool with
 
 ### Default EC2NodeClass: `blueprints/nodeclasses/default.yaml`
 
-The node class the general pool launches with: the node IAM role, the latest Amazon Linux 2023
-EKS-optimized AMI (`alias: al2023@latest`), and subnets and security groups discovered by the
-`karpenter.sh/discovery` tag. It will be hardened (pinned AMI version, IMDSv2, encrypted gp3 root
-volume) as the next blueprint.
+The node class the general pool launches with. It uses the node IAM role, and finds subnets and
+security groups by the `karpenter.sh/discovery` tag. Every setting below is a hardening choice:
+
+| Setting | Value | Why |
+|---------|-------|-----|
+| AMI | `alias: al2023@latest` | Amazon Linux 2023 EKS-optimized AMI matched to the cluster version |
+| `metadataOptions.httpTokens` | `required` | IMDSv2 only; blocks the SSRF-to-credentials path IMDSv1 allows |
+| `httpPutResponseHopLimit` | `1` | Pods can't reach the node's instance credentials; they use EKS Pod Identity or IRSA |
+| `httpProtocolIPv6` | `disabled` | No IMDS over IPv6 unless the cluster is IPv6 |
+| Root volume | 50 GiB `gp3`, 3000 IOPS, 125 MB/s, encrypted, deleted with the node | Room for container images; gp3 baseline performance at gp3 prices |
+| `associatePublicIPAddress` | `false` | No public IPs, even in subnets that assign them by default |
+| Tags | `karpenter.sh/discovery`, `managed-by: karpenter` | Discovery, cost allocation and clean-up |
+
+**Pinning the AMI.** `al2023@latest` follows each new EKS AMI release, and Karpenter treats a new
+AMI as drift and replaces nodes (inside the NodePool's drift budget). That keeps nodes patched,
+but in production you may want to choose when it happens: pin a release such as
+`al2023@v20251201` and bump it through a pull request, after testing in a lower environment.
+
+**Hop limit 2.** A few node agents running in containers still read instance metadata directly.
+If one of yours does, raise the hop limit to `2` for a node class dedicated to it rather than for
+every node.
+
+**Customer managed keys.** Add `kmsKeyID` under `ebs` to encrypt root volumes with your own KMS
+key; the node role then needs `kms:CreateGrant`, `kms:Decrypt` and `kms:GenerateDataKey*` on it.
 
 ## Validating manifests
 
@@ -161,6 +181,10 @@ the object and the problem. The exit status is `0` when there are no errors, `1`
 | NodePool | Spot pools pinned to fewer than four instance types | warning |
 | EC2NodeClass | Exactly one of `spec.role` or `spec.instanceProfile` | error |
 | EC2NodeClass | `amiSelectorTerms`, `subnetSelectorTerms` and `securityGroupSelectorTerms` each have at least one term | error |
+| EC2NodeClass | `metadataOptions.httpTokens` is not `optional` (IMDSv2 required) | error |
+| EC2NodeClass | `httpPutResponseHopLimit` no higher than 2 | warning |
+| EC2NodeClass | Every EBS mapping is encrypted (`encrypted: false` is an error; leaving it unset is a warning) | error / warning |
+| EC2NodeClass | No `gp2` volumes, no public IP addresses | warning |
 
 The checks cover the mistakes that pass `kubectl apply` but break provisioning later: a
 NodePool pointing at a node class that was renamed, a requirement that can never match, or a node
@@ -195,7 +219,6 @@ CI runs ruff, pytest and `python3 scripts/validate.py --strict` on every push an
 
 ## Roadmap
 
-- [ ] EC2NodeClass: AL2023, IMDSv2, encrypted gp3 root volume
 - [ ] GPU NodePool with taints
 - [ ] Argo CD app-of-apps bootstrap
 - [ ] CI: kubeconform with the CRD catalog and yamllint

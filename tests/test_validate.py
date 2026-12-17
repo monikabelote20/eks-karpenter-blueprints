@@ -227,3 +227,62 @@ def test_repository_manifests_pass_strict():
     root = Path(__file__).resolve().parents[1]
     paths = [str(root / p) for p in validate.DEFAULT_PATHS if (root / p).exists()]
     assert validate.main(paths + ["--strict"]) == 0
+
+
+HARDENED = (
+    NODECLASS
+    + """\
+  associatePublicIPAddress: false
+  metadataOptions:
+    httpEndpoint: enabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 50Gi
+        volumeType: gp3
+        encrypted: true
+"""
+)
+
+
+def test_hardened_nodeclass_is_clean(tmp_path):
+    report, _ = run(tmp_path, HARDENED)
+    assert report.errors == [] and report.warnings == []
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "kind", "message"),
+    [
+        ("httpTokens: required", "httpTokens: optional", "errors", "require IMDSv2"),
+        (
+            "httpPutResponseHopLimit: 1",
+            "httpPutResponseHopLimit: 3",
+            "warnings",
+            "lets containers reach IMDS",
+        ),
+        ("httpPutResponseHopLimit: 1", "httpPutResponseHopLimit: 2", None, None),
+        (
+            "associatePublicIPAddress: false",
+            "associatePublicIPAddress: true",
+            "warnings",
+            "nodes get public IPs",
+        ),
+        ("encrypted: true", "encrypted: false", "errors", "/dev/xvda: EBS volume is not encrypted"),
+        ("        encrypted: true\n", "", "warnings", "rather than relying on the account default"),
+        ("volumeType: gp3", "volumeType: gp2", "warnings", "gp2 volume"),
+    ],
+)
+def test_hardening_checks(tmp_path, old, new, kind, message):
+    report, _ = run(tmp_path, HARDENED.replace(old, new))
+    if kind is None:
+        assert report.errors == [] and report.warnings == []
+    else:
+        messages = getattr(report, kind)
+        assert any(message in m for m in messages), messages
+
+
+def test_defaults_are_not_flagged(tmp_path):
+    report, _ = run(tmp_path, NODECLASS)
+    assert report.errors == [] and report.warnings == []

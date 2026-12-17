@@ -226,6 +226,46 @@ def check_nodeclass(doc: Doc, report: Report) -> None:
         terms = spec.get(key)
         if not isinstance(terms, list) or not terms:
             report.error(doc, f"spec.{key} needs at least one term")
+    check_hardening(doc, spec, report)
+
+
+def check_hardening(doc: Doc, spec: dict, report: Report) -> None:
+    """IMDSv2, encrypted volumes and no public IPs.
+
+    Karpenter's own defaults are already safe (IMDSv2 with a hop limit of 1 and an
+    encrypted root volume), so these checks only fire on explicit settings that
+    weaken them, or on volumes that leave encryption to the account default.
+    """
+    metadata = spec.get("metadataOptions") or {}
+    if metadata.get("httpTokens") == "optional":
+        report.error(
+            doc, "metadataOptions.httpTokens is optional: require IMDSv2 (httpTokens: required)"
+        )
+    hop_limit = metadata.get("httpPutResponseHopLimit")
+    if isinstance(hop_limit, int) and hop_limit > 2:
+        report.warn(
+            doc,
+            f"httpPutResponseHopLimit {hop_limit} lets containers reach IMDS; "
+            "use 1, or 2 if an agent needs it",
+        )
+    if spec.get("associatePublicIPAddress") is True:
+        report.warn(doc, "associatePublicIPAddress is true: nodes get public IPs")
+
+    for i, mapping in enumerate(spec.get("blockDeviceMappings") or []):
+        ebs = (mapping or {}).get("ebs") or {}
+        device = (mapping or {}).get("deviceName", f"blockDeviceMappings[{i}]")
+        encrypted = ebs.get("encrypted")
+        if encrypted is False:
+            report.error(doc, f"{device}: EBS volume is not encrypted")
+        elif encrypted is None:
+            report.warn(
+                doc, f"{device}: set encrypted: true rather than relying on the account default"
+            )
+        if ebs.get("volumeType") == "gp2":
+            report.warn(
+                doc,
+                f"{device}: gp2 volume; gp3 is about 20% cheaper with better baseline performance",
+            )
 
 
 def validate(docs: list[Doc], report: Report) -> None:

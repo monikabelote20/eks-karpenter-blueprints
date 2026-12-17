@@ -9,6 +9,10 @@ aims to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once i
 
 ### Added
 
+- Hardened the default EC2NodeClass: IMDSv2 only with a hop limit of 1, an encrypted 50 GiB gp3 root
+  volume, no public IP addresses, and a `managed-by` tag.
+- Validator checks for IMDSv1, high IMDS hop limits, unencrypted or gp2 EBS volumes and public IP
+  addresses on EC2NodeClasses.
 - General-purpose NodePool (`blueprints/nodepools/general.yaml`): spot and on-demand mix across c, m
   and r families from generation 6, consolidation after one minute, a 10% disruption budget, a
   business-hours drift freeze, 30-day node expiry and 1000 vCPU / 4000 GiB limits.

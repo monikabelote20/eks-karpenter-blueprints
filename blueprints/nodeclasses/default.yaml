@@ -3,6 +3,15 @@
 # Replace ${CLUSTER_NAME} with your cluster name. Subnets and security groups are
 # discovered by the karpenter.sh/discovery tag, which the EKS blueprints and most
 # Terraform modules already put on the cluster's private subnets and node security group.
+#
+# Hardening:
+# - Amazon Linux 2023 EKS-optimized AMI. `al2023@latest` follows new AMI releases, which
+#   Karpenter rolls out as drift; pin a version (for example `al2023@v20251201`) in
+#   production to control when that happens.
+# - IMDSv2 only, with a hop limit of 1 so pods can't reach the instance's credentials.
+#   Pods get AWS access through EKS Pod Identity or IRSA instead.
+# - Encrypted gp3 root volume with the gp3 baseline performance, deleted with the node.
+# - No public IP addresses, even in subnets that assign them by default.
 apiVersion: karpenter.k8s.aws/v1
 kind: EC2NodeClass
 metadata:
@@ -17,5 +26,21 @@ spec:
   securityGroupSelectorTerms:
     - tags:
         karpenter.sh/discovery: ${CLUSTER_NAME}
+  associatePublicIPAddress: false
+  metadataOptions:
+    httpEndpoint: enabled
+    httpProtocolIPv6: disabled
+    httpPutResponseHopLimit: 1
+    httpTokens: required
+  blockDeviceMappings:
+    - deviceName: /dev/xvda
+      ebs:
+        volumeSize: 50Gi
+        volumeType: gp3
+        iops: 3000
+        throughput: 125
+        encrypted: true
+        deleteOnTermination: true
   tags:
     karpenter.sh/discovery: ${CLUSTER_NAME}
+    managed-by: karpenter
